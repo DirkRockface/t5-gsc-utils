@@ -16,43 +16,55 @@ namespace sql = sqlpp::mysql;
 
 namespace mysql
 {
-	constexpr auto max_connections = 100;
+	constexpr auto max_connections = 256;
 	constexpr auto connection_timeout = 200s;
 
 	using database_mutex_t = std::recursive_mutex;
 	using database_t = std::unique_ptr<sql::connection>;
 
-	utils::concurrency::container<sql::connection_config>& get_config();
-
-	class connection
+	struct connection_t
 	{
-	public:
-		connection() = default;
-		void check();
-		void cleanup();
-
 		database_t db;
 		database_mutex_t mutex;
-
-	private:
-		std::chrono::high_resolution_clock::time_point start_;
-		std::chrono::high_resolution_clock::time_point last_access_;
-
+		std::chrono::high_resolution_clock::time_point start;
+		std::chrono::high_resolution_clock::time_point last_access;
 	};
 
-	connection* get_connection(std::unique_lock<database_mutex_t>& lock);
+	extern std::array<connection_t, max_connections> connection_pool;
+
+	utils::concurrency::container<sql::connection_config>& get_config();
 
 	template <typename T = void, typename F>
 	T access(F&& accessor)
 	{
-		std::unique_lock<database_mutex_t> lock;
-		auto conn = get_connection(lock);
-		if (conn == nullptr)
+		for (auto& connection : connection_pool)
 		{
-			throw std::runtime_error("out of connections");
+			std::unique_lock<database_mutex_t> lock(connection.mutex, std::try_to_lock);
+			if (!lock.owns_lock())
+			{
+				continue;
+			}
+
+			const auto now = std::chrono::high_resolution_clock::now();
+			const auto diff = now - connection.start;
+
+			if (!connection.db.get() || !connection.db->ping_server() || diff >= 1h)
+			{
+				get_config().access([&](sql::connection_config& cfg)
+				{
+					connection.db = std::make_unique<sql::connection>(cfg);
+					connection.start = now;
+				});
+			}
+
+			connection.last_access = now;
+			return accessor(connection.db);
 		}
 
-		conn->check();
-		return accessor(conn->db);
+		throw std::runtime_error("out of connections");
 	}
+
+	void cleanup_connections();
+
+	void run_tasks();
 }
